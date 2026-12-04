@@ -1,6 +1,7 @@
 from __future__ import annotations as _annotations
 
 import asyncio
+import threading
 import warnings
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from dirty_equals import IsJson, IsList
 
 # `StatusCode` lives in `opentelemetry-api`, a core dependency, so it needs no guard.
 from opentelemetry.trace import StatusCode
-from pydantic import BaseModel, TypeAdapter, ValidationError, model_serializer
+from pydantic import BaseModel, TypeAdapter, ValidationError, field_serializer, model_serializer
 from typing_extensions import TypedDict
 
 from pydantic_ai import (
@@ -50,6 +51,7 @@ from pydantic_ai.toolsets.abstract import ToolsetTool
 from pydantic_ai.toolsets.function import FunctionToolset
 from pydantic_ai.toolsets.wrapper import WrapperToolset
 from pydantic_ai.usage import RequestUsage
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 from tests.function_model_prefix import INSTRUCTIONS_CHANGE_MID_RUN
 
 from ._inline_snapshot import snapshot
@@ -5496,3 +5498,109 @@ def test_a_retry_past_the_budget_records_its_cause_alone(
     assert {key: value for key, value in tool_span.items() if '.retry.' in key} == {
         'pydantic_ai.tool.retry.cause': 'model_retry'
     }
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_tool_result_is_serialized_for_its_span_off_the_event_loop(capfire: CaptureLogfire) -> None:
+    """A large result takes seconds to serialize, so recording it on the tool span must not hold the event loop."""
+    loop_thread = threading.get_ident()
+    serialized_off_loop: list[bool] = []
+
+    class Row(BaseModel):
+        value: int
+
+        @field_serializer('value')
+        def record_thread(self, value: int) -> int:
+            serialized_off_loop.append(threading.get_ident() != loop_thread)
+            return value
+
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=InstrumentationSettings())])
+
+    @agent.tool_plain
+    def fetch_row() -> Any:
+        return Row(value=1)
+
+    await agent.run('go')
+
+    assert any(serialized_off_loop)
+    [tool_span] = [
+        span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'execute_tool fetch_row'
+    ]
+    assert tool_span['attributes']['gen_ai.tool.call.result'] == '{"value":1}'
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_message_history_is_serialized_for_spans_off_the_event_loop(capfire: CaptureLogfire) -> None:
+    """A large history takes seconds to serialize, so neither the model request span nor the run span may do it on the loop."""
+    loop_thread = threading.get_ident()
+    conversions: list[tuple[bool, int]] = []
+
+    class RecordingSettings(InstrumentationSettings):
+        def messages_to_otel_messages(
+            self, messages: list[ModelMessage], *, mcp_url_ids: frozenset[str] = frozenset()
+        ) -> list[Any]:
+            conversions.append((threading.get_ident() != loop_thread, len(messages)))
+            return super().messages_to_otel_messages(messages, mcp_url_ids=mcp_url_ids)
+
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=RecordingSettings())])
+
+    result = await agent.run('go')
+
+    assert all(off_loop for off_loop, _ in conversions)
+    # The request span converts the response and the input message, the run span converts each message once, and the
+    # end-of-run check for in-place mutation converts the cached input message again.
+    assert sum(count for _, count in conversions) == 2 + len(result.all_messages()) + 1
+
+    @agent.tool_plain
+    def fail() -> None:
+        raise RuntimeError('boom')
+
+    conversions.clear()
+    with pytest.raises(RuntimeError, match='boom'):
+        await agent.run('go')
+
+    assert conversions and all(off_loop for off_loop, _ in conversions)
+
+
+@pytest.mark.skipif(not logfire_installed, reason='logfire not installed')
+async def test_cancelling_a_run_waits_for_its_tool_span_to_be_written(capfire: CaptureLogfire) -> None:
+    """An `anyio` shield doesn't stop a native `Task.cancel()`, which must not end a span a thread is still writing."""
+    loop = asyncio.get_running_loop()
+    cancel_delivered = threading.Event()
+    tool_tasks: list[asyncio.Task[Any]] = []
+
+    def cancel_run() -> None:
+        run.cancel()
+        wait_for_tool_task()
+
+    def wait_for_tool_task() -> None:
+        # The run forwards its cancellation to the tool's task. The step that delivers it there is queued before
+        # anything scheduled once the task shows it.
+        loop.call_soon(cancel_delivered.set if tool_tasks[0].cancelling() else wait_for_tool_task)
+
+    class CancellingResult(BaseModel):
+        @model_serializer
+        def serialize(self) -> str:
+            if not cancel_delivered.is_set():
+                loop.call_soon_threadsafe(cancel_run)
+                assert cancel_delivered.wait(timeout=READINESS_WAIT_TIMEOUT)
+            return 'row'
+
+    agent = Agent(TestModel(), capabilities=[Instrumentation(settings=InstrumentationSettings())])
+
+    @agent.tool_plain
+    async def fetch_row() -> Any:
+        task = asyncio.current_task()
+        assert task is not None
+        tool_tasks.append(task)
+        return CancellingResult()
+
+    run = asyncio.create_task(agent.run('go'))
+
+    with pytest.raises(asyncio.CancelledError):
+        await run
+
+    [tool_span] = [
+        span for span in capfire.exporter.exported_spans_as_dict() if span['name'] == 'execute_tool fetch_row'
+    ]
+    assert tool_span['attributes']['gen_ai.tool.call.result'] == '"row"'

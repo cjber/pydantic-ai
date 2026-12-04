@@ -920,6 +920,14 @@ class AbstractCapability(_CapabilityAuthority, ABC, Generic[AgentDepsT]):
         """Whether this capability or a wrapped capability overrides `get_workspace`."""
         return type(self).get_workspace is not AbstractCapability.get_workspace
 
+    def _forbids_threads(self) -> bool:
+        """Whether the run is on an event loop that can't use threads, such as a Temporal workflow's.
+
+        A durability capability is `innermost`, so a `disable_threads` in its `wrap_run` doesn't cover what an outer
+        capability does after its handler returns. That capability asks this instead.
+        """
+        return False
+
     def get_workspace(self, ctx: RunContext[AgentDepsT], *, ref: WorkspaceRef | None) -> WorkspaceBackend | None:
         """Return the run's workspace backend for `ref`, or `None` to leave it to another capability.
 

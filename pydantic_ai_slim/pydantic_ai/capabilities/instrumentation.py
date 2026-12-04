@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 from collections.abc import Awaitable, Callable
 from dataclasses import KW_ONLY, dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from opentelemetry.baggage import set_baggage as _otel_set_baggage
@@ -34,7 +35,7 @@ from pydantic_ai._instrumentation import (
     serialize_any,
 )
 from pydantic_ai._output import build_retried_tool_return
-from pydantic_ai._utils import UNSET, Unset
+from pydantic_ai._utils import UNSET, Unset, run_in_executor_to_completion
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -334,37 +335,54 @@ class Instrumentation(AbstractCapability[Any]):
                 return result
             finally:
                 _otel_detach(token)
-                if span.is_recording():
-                    # A lazy sandbox may acquire its ref only after the span starts.
-                    if (workspace_ref := ctx.workspace.ref) is not None:
-                        span.set_attribute('pydantic_ai.workspace.provider', workspace_ref.provider)
-                        span.set_attribute('pydantic_ai.workspace.id', workspace_ref.id)
-                    # Get current messages and metadata from the result (which holds the up-to-date state).
-                    # ctx.messages/ctx.metadata may be stale because the run state is mutated during execution.
-                    if result is not None:
-                        message_history = result.all_messages()
-                        metadata = result.metadata
-                    else:
-                        # On error, use the last messages seen during model requests.
-                        message_history = self._last_messages or ctx.messages
-                        metadata = ctx.metadata
-                    span.set_attributes(self._run_span_end_attributes(ctx, message_history, metadata))
-                    if result is not None:
-                        # One O(history) pass per run: turn any silent staleness the per-request
-                        # fragment cache may have recorded into a loud signal. Skipped when the run
-                        # errored: with warnings configured as errors, warning here in the `finally`
-                        # would displace the propagating run exception.
-                        if self._message_json_cache and has_stale_message_json(
-                            settings, message_history, self._message_json_cache
-                        ):
-                            warnings.warn(
-                                'In-place mutation of messages already in the history was detected during this run: '
-                                "the `gen_ai.input.messages` attribute recorded on the run's model request spans may "
-                                'not match the messages actually sent to the model. Mutating history messages in '
-                                'place is not supported; build new message or part objects instead, e.g. via a '
-                                'history processor.',
-                                MessageHistoryMutatedWarning,
-                            )
+                if span.is_recording() and await self._finish_run_span_off_loop(span, ctx, result):
+                    warnings.warn(
+                        'In-place mutation of messages already in the history was detected during this run: '
+                        "the `gen_ai.input.messages` attribute recorded on the run's model request spans may "
+                        'not match the messages actually sent to the model. Mutating history messages in '
+                        'place is not supported; build new message or part objects instead, e.g. via a '
+                        'history processor.',
+                        MessageHistoryMutatedWarning,
+                    )
+
+    async def _finish_run_span_off_loop(
+        self, span: Span, ctx: RunContext[AgentDepsT], result: AgentRunResult[Any] | None
+    ) -> bool:
+        """`_finish_run_span` off the event loop, as serializing a long or large history stalls every other task."""
+        finish = partial(self._finish_run_span, span, ctx, result)
+        assert ctx.root_capability is not None
+        if ctx.root_capability._forbids_threads():
+            return finish()
+        return await run_in_executor_to_completion(finish)
+
+    def _finish_run_span(self, span: Span, ctx: RunContext[Any], result: AgentRunResult[Any] | None) -> bool:
+        """Record the end of the run on its span, from `wrap_run`'s `finally`; `result` is `None` when the run errored.
+
+        Returns whether `wrap_run` should warn that the run mutated messages already in its history in place.
+        """
+        settings = self.settings
+        # A lazy sandbox may acquire its ref only after the span starts.
+        if (workspace_ref := ctx.workspace.ref) is not None:
+            span.set_attribute('pydantic_ai.workspace.provider', workspace_ref.provider)
+            span.set_attribute('pydantic_ai.workspace.id', workspace_ref.id)
+        # Get current messages and metadata from the result (which holds the up-to-date state).
+        # ctx.messages/ctx.metadata may be stale because the run state is mutated during execution.
+        if result is not None:
+            message_history = result.all_messages()
+            metadata = result.metadata
+        else:
+            # On error, use the last messages seen during model requests.
+            message_history = self._last_messages or ctx.messages
+            metadata = ctx.metadata
+        span.set_attributes(self._run_span_end_attributes(ctx, message_history, metadata))
+        # One O(history) pass per run: turn any silent staleness the per-request fragment cache may have
+        # recorded into a loud signal. Skipped when the run errored: with warnings configured as errors,
+        # warning in the `finally` would displace the propagating run exception.
+        return bool(
+            result is not None
+            and self._message_json_cache
+            and has_stale_message_json(settings, message_history, self._message_json_cache)
+        )
 
     def _run_span_end_attributes(
         self,
@@ -465,6 +483,19 @@ class Instrumentation(AbstractCapability[Any]):
                 model_response_span_capture(request_context, capture_response),
                 observe_continuation_segments(request_context, segments.append),
             ):
+
+                def record_response(served: ModelResponse) -> None:
+                    prepared_request_context = finish(
+                        served,
+                        time_to_first_chunk=captured_time_to_first_chunk,
+                        usage_response=_usage_response(request_context),
+                    )
+                    # Use the prepared parameters so prompted-output instructions match the model payload.
+                    track_request(prepared_request_context)
+                    # The provider served this request even if a later hook rejected the response
+                    # (e.g. `after_model_request` raising `ModelRetry`), so its cache usage counts.
+                    self._record_cache_health(request_context, served, segments)
+
                 try:
                     response = await handler(request_context)
                 except BaseException:
@@ -473,25 +504,11 @@ class Instrumentation(AbstractCapability[Any]):
                         # request content only after the request reaches the model-call boundary.
                         track_request(request_context)
                     else:
-                        prepared_request_context = finish(
-                            captured_response,
-                            time_to_first_chunk=captured_time_to_first_chunk,
-                            usage_response=_usage_response(request_context),
-                        )
-                        track_request(prepared_request_context)
-                        # The provider served this request even if a later hook rejected the response
-                        # (e.g. `after_model_request` raising `ModelRetry`), so its cache usage counts.
-                        self._record_cache_health(request_context, captured_response, segments)
+                        await run_in_executor_to_completion(partial(record_response, captured_response))
                     raise
 
-                prepared_request_context = finish(
-                    response,
-                    time_to_first_chunk=captured_time_to_first_chunk,
-                    usage_response=_usage_response(request_context),
-                )
-                # Use the prepared parameters so prompted-output instructions match the model payload.
-                track_request(prepared_request_context)
-                self._record_cache_health(request_context, response, segments)
+                # Off the loop: serializing a long or large history takes long enough to stall every other task.
+                await run_in_executor_to_completion(partial(record_response, response))
                 return response
 
     def _record_cache_health(
@@ -699,11 +716,7 @@ class Instrumentation(AbstractCapability[Any]):
                     span.set_status(StatusCode.ERROR)
                 raise
             except SkipToolExecution as e:
-                if include_content and span.is_recording():
-                    span.set_attribute(
-                        names.tool_result_attr,
-                        e.result if isinstance(e.result, str) else serialize_result(e.result),
-                    )
+                await self._record_tool_result(span, e.result, serialize_result)
                 raise
             except ToolRetryError as e:
                 _record_retry(span, names, e, run_context)
@@ -732,13 +745,21 @@ class Instrumentation(AbstractCapability[Any]):
                 span.set_status(StatusCode.ERROR)
                 raise
 
-            if include_content and span.is_recording():
-                span.set_attribute(
-                    names.tool_result_attr,
-                    result if isinstance(result, str) else serialize_result(result),
-                )
+            await self._record_tool_result(span, result, serialize_result)
 
         return result
+
+    async def _record_tool_result(self, span: Span, result: Any, serialize_result: Callable[[Any], str]) -> None:
+        """Record a tool or output function's result, or a `SkipToolExecution` replacement, on its span."""
+        if not (self.settings.include_content and span.is_recording()):
+            return
+
+        def record() -> None:
+            serialized = result if isinstance(result, str) else serialize_result(result)
+            span.set_attribute(self._instrumentation_names.tool_result_attr, serialized)
+
+        # A large result takes seconds to walk and serialize, which would stall every other task on the loop.
+        await run_in_executor_to_completion(record)
 
     async def wrap_tool_execute(
         self,

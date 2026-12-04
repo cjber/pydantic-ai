@@ -2516,6 +2516,17 @@
         "pydantic_ai_slim/pydantic_ai/durable_exec/_base.py::_operation_capability_id"
       ]
     },
+    "AbstractCapability._forbids_threads": {
+      "engines": [
+        "temporal"
+      ],
+      "kinds": [
+        "override"
+      ],
+      "sites": [
+        "pydantic_ai_slim/pydantic_ai/durable_exec/temporal/_durability.py::TemporalDurability._forbids_threads"
+      ]
+    },
     "AbstractCapability._get_default_run_id_for_inputs": {
       "engines": [
         "prefect"

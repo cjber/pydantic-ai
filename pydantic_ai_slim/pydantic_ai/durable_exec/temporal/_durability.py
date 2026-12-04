@@ -622,6 +622,9 @@ class TemporalDurability(BaseDurabilityCapability[AgentDepsT]):
     def get_default_conversation_id(self, run_id: str) -> str | None:
         return conversation_id_from_run_id(run_id) if self.in_durable_context else None
 
+    def _forbids_threads(self) -> bool:
+        return self.in_durable_context
+
     def get_run_clock(self) -> Callable[[], datetime] | None:
         # `workflow.now()` is replay-safe: a replayed run computes the same deadline and timer.
         return workflow.now if self.in_durable_context else None

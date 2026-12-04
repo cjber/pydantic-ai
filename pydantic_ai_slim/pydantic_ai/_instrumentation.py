@@ -319,9 +319,11 @@ def _redact_binary_content(value: Any, active: set[int]) -> object:
     from pydantic_ai._mcp_apps import redact_mcp_app_binary
     from pydantic_ai.messages import BinaryContent, ToolReturn
 
-    identity = id(value)
     if not isinstance(value, (BinaryContent, ToolReturn, DeferredToolRequests, Mapping, list, tuple)):
         return value
+    # Taken only for the values that can recurse: `id()` raises an audit event, so any installed
+    # audit hook would otherwise run once for every scalar in the result.
+    identity = id(value)  # pyright: ignore[reportUnknownArgumentType]
     if identity in active:
         return CIRCULAR_REFERENCE_PLACEHOLDER
 
