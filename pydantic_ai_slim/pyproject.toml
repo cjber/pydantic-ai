@@ -6,9 +6,9 @@ build-backend = "hatchling.build"
 source = "uv-dynamic-versioning"
 
 [tool.uv-dynamic-versioning]
+# A fixed version: a git install without tags would otherwise compute 0.0.x.
 vcs = "git"
-style = "pep440"
-bump = true
+format-jinja = "2.75.0+offload.1"
 
 [project]
 name = "pydantic-ai-slim"
@@ -65,7 +65,7 @@ dependencies = [
     # worker threads, so concurrent first requests no longer configure the shared context at once and crash (#12530).
     "truststore>=0.10.5; sys_platform != 'emscripten'",
     "pydantic>=2.12",
-    "pydantic-graph=={{ version }}",
+    "pydantic-graph==2.75.0+offload.1",
     "opentelemetry-api>=1.28.0",
     "typing-inspection>=0.4.0",
     # `genai-prices>=0.2.3` has Anthropic's fast mode price variants, which `provider_details['speed'] == 'fast'` selects.
@@ -161,7 +161,7 @@ mcp = ["fastmcp-slim[client]>=3.3.0,<5"]
 # because a pre-release floor opts resolvers into FastMCP pre-releases.
 mcp-tasks = ["fastmcp-tasks>=4.0.0,<5", "fastmcp-slim[client]>=4.0.0,<5"]
 # Evals
-evals = ["pydantic-evals=={{ version }}"]
+evals = ["pydantic-evals==2.75.0"]
 # UI
 ui = ["starlette>=0.46.2"]
 # AG-UI
